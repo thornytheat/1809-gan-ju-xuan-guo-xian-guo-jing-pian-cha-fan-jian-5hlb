@@ -11,6 +11,7 @@ docker compose exec -T app pytest -q
 
 ```sh
 docker compose exec -T app python -m citralign.cli evidence
+docker compose exec -T app python -m citralign.cli cutover
 docker compose exec -T app python -m citralign.cli compare --capacity 0
 docker compose down
 ```

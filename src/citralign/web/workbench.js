@@ -5,6 +5,8 @@ const statusLabels = {scheduled:'已排入',manual:'人工复核',waiting:'等�
 const reasonLabels = {AREA_UNAVAILABLE:'分区暂停',CAPACITY_SHORTFALL:'容量不足',BELOW_ACTION_THRESHOLD:'低于处置阈值',
   CAPACITY_RESERVED:'已预留容量',OUTSIDE_READING_ENVELOPE:'读数超出适用范围',AREA_WITHOUT_HISTORY:'分区缺少历史',
   OUTSIDE_TRAINING_SUPPORT:'超出训练支持',CALIBRATION_REVIEW:'校准样本不足'};
+const cutoverLabels = {STABLE:'无需换版',COMPOSITION_ONLY:'仅来料比例变化',KEEP:'保留旧版',SWITCH:'已换新模型',
+  DEFERRED:'等待实测',FAILED:'换版失败,保留旧版'};
 const numbers = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 let catalog, active, selected = '', revision = 0, serial = 0, operatorKey = '', ready = false;
 
@@ -35,7 +37,7 @@ function metrics() {
   const markers = [[catalog.capacity_label,summary.used + ' / ' + summary.capacity],
     ['排入 / 待复核',(summary.states.scheduled||0)+' / '+(summary.states.manual||0)],
     ['留出 '+evidence.validation.metric,formatted(evidence.validation.model)],
-    ['交付隔离',evidence.source.rejected+' 筆']];
+    ['模型版本',cutoverLabels[evidence.cutover?.state]||'—']];
   $('metrics').replaceChildren(...markers.map(([label,value])=>{
     const item=node('article',undefined,'metric');
     item.append(node('small',label),node('strong',String(value))); return item;
@@ -53,8 +55,16 @@ function table(headers, values) {
 }
 function renderModel() {
   const {evidence}=active;
-  const {validation,calibration,shift}=evidence;
+  const {validation,calibration,shift,cutover,scoring}=evidence;
+  const cutoverSummary=cutover?[
+    node('p',`换版判定：${cutoverLabels[cutover.state]||cutover.state} · 计分 ${scoring.role==='challenger'?'新模型':'旧模型'} · 训练截止 ${new Date(cutover.training.cutoff).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}（${cutover.training.count} 笔，晚到 ${cutover.training.late_excluded} 笔不补入）`),
+    cutover.areas.length?table(['工位','实测','旧版误差','新版误差','变化'],
+      cutover.areas.map(area=>[area.area,area.measured,formatted(area.champion),formatted(area.challenger),
+        (area.difference>0?'+':'')+formatted(area.difference)])):null,
+    node('p',`换版依据：${(cutover.reasons||[]).join(' · ')||'—'}`)
+  ].filter(Boolean):[];
   $('model-contents').replaceChildren(
+    ...cutoverSummary,
     node('p',`${evidence.model.estimator} · 训练 ${evidence.model.training_count} 笔 · 校准 ${calibration.samples} 笔 · 留出 ${validation.count} 笔`),
     node('p',`历史基线 ${formatted(validation.baseline)} · 区间覆盖 ${validation.covered} / ${validation.count} · 分布外 ${shift.outside}`),
     table(['分区','留出','误差'],validation.strata.map(item=>[item.area,item.n,formatted(item.loss)])),

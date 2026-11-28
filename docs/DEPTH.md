@@ -12,6 +12,7 @@
 | M6 | harvest_shift · 按历史分桶和工位构成报告分布变化 | 分级返拣单 | `src/citralign/harvest_shift/service.py` | `tests/test_harvest_shift.py` |
 | M7 | size_repick · 按多条状态约束和可用容量形成处置单 | 分级返拣单 | `src/citralign/size_repick/service.py` | `tests/test_size_repick.py` |
 | M8 | grade_docket · 原子签发、并发拦截和 CSV 守恒导出 | 分级返拣单 | `src/citralign/grade_docket/service.py` | `tests/test_grade_docket.py` |
+| M9 | model_cutover · 按工位内变化判定换版、冻结截止训练、同批留出比较与失败回退 | 分级返拣单 | `src/citralign/model_cutover/service.py` | `tests/test_model_cutover.py` |
 
 ## 陷阱登记
 
@@ -27,9 +28,13 @@
 | TRAP-44 | 分布外警戒转人工 | 显式边界验证与可定位回执 | `src/citralign/size_profile/service.py` | `tests/test_size_profile.py::test_ood_can_veto_a_high_point_forecast` |
 | TRAP-53 | 逐笔与批量推断一致 | 显式边界验证与可定位回执 | `src/citralign/fruit_knn/service.py` | `tests/test_fruit_knn.py::test_batch_and_singleton_agree` |
 | TRAP-54 | 上游变化更新预览指纹 | 显式边界验证与可定位回执 | `src/citralign/grade_docket/service.py` | `tests/test_grade_docket.py::test_changed_input_rejects_old_preview` |
+| TRAP-55 | 来料比例变化触发全线漂移但工位工艺未变 | 只在工位内可比时进入候选，纯比例变化不重训 | `src/citralign/model_cutover/service.py` | `tests/test_model_cutover.py::test_global_alarm_alone_does_not_train_a_new_version` |
+| TRAP-56 | 训练截止后晚到的实测样本不得补入 | 在 `calibration_end` 冻结训练快照并列出 `deferred` | `src/citralign/model_cutover/service.py` | `tests/test_model_cutover.py::test_cutoff_training_defers_late_and_immature_labels` |
+| TRAP-57 | 任一有实测工位变差即保留旧版，换版失败保留旧版 | 同批留出按工位比较，切换失败整批回退 | `src/citralign/model_cutover/service.py` | `tests/test_model_cutover.py::test_sample_keeps_version_when_a_measured_area_regresses`、`::test_switch_failure_keeps_old_version` |
 
 ## 对账与不变量规则
 
 - 返拣占用分钟 = 已预留量 + 剩余量。
 - 预览绑定输入数据、建模结果和容量参数。签发凭当前版本比较并返回可回放快照。
 - 原始交付数量等于接收笔数和隔离笔数之和。
+- 换版只读 `calibration_end` 前的成熟实测；晚到样本不计入当轮训练，换版结果进入预览指纹。

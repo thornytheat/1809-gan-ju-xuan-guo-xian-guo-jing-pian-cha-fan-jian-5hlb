@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict,replace
 from datetime import datetime
 from pathlib import Path
 import json
@@ -12,6 +12,7 @@ from .packline_score.service import grading_calibrate, grading_evaluate, grading
 from .harvest_shift.service import grading_watch, grading_conditional_population, grading_isolate_mix, grading_paired_historical_reasons, grading_observable_shift_alerts
 from .size_repick.service import grading_build_plan, grading_judge, grading_affected, grading_reserve_sensitivity, grading_availability_impact
 from .grade_docket.service import grading_fingerprint
+from .model_cutover.service import grading_cutover_training, grading_evaluate_cutover
 
 grading_DATA = Path(__file__).resolve().parents[2]/'sample_data'
 grading_DEFAULT_INPUT = grading_DATA/'citralign-business-export.csv'
@@ -21,6 +22,8 @@ grading_DEFAULT_CLOCK = grading_DATA/'decision-window.json'
 class Session:
     def __init__(self, source=grading_DEFAULT_INPUT, specification=grading_DEFAULT_CLOCK):
         payload = Path(source).read_bytes()
+        self.source_path = source
+        self.clock_path = specification
         raw_clock = json.loads(Path(specification).read_text(encoding='utf-8'))
         self.clock = grading_Clock(*(datetime.fromisoformat(raw_clock[key]) for key in
                              ('opened','fit_end','calibration_end','scored')), raw_clock['embargo_hours'])
@@ -40,18 +43,54 @@ class Session:
         baseline = grading_benchmark([row.target for row in grading_training if not row.censored],grading_CLASSIFICATION)
         self.validation = grading_evaluate(grading_paired(self.model,audit_rows),self.calibration,baseline,grading_CLASSIFICATION)
         self.shift = grading_watch(grading_training,tuple(self.live_signals.values()),self.geometry)
-        self.candidates = tuple(grading_judge(ticket,self.live_signals[ticket.reference],self.calibration,
-                                      grading_support_check(self.live_signals[ticket.reference],self.geometry,
-                                                    {row.area for row in grading_training}),self.model)
-                                for ticket in self.replay.live)
+        cutover_training, cutover_deferred, cutover_cutoff = grading_cutover_training(self.source.rows,self.clock)
+        self.cutover = grading_evaluate_cutover(champion=self.model,champion_calibration=self.calibration,
+                                                report=self.shift,reference=grading_training,
+                                                live=tuple(self.live_signals.values()),
+                                                training=cutover_training,holdout=audit_rows,
+                                                cutoff=cutover_cutoff,deferred=cutover_deferred,
+                                                classification=grading_CLASSIFICATION)
+        # 试算随换版采用新模型及其校准；未换版或切换失败时保留旧版。
+        self.cutover_fallback = None
+        self.scoring_model = self.model
+        self.scoring_calibration = self.calibration
+        self.scoring_geometry = self.geometry
+        grading_scoring = None
+        if self.cutover.switched:
+            try:
+                grading_scoring = self._score_live(self.cutover.challenger_model,
+                                                   self.cutover.challenger_calibration,
+                                                   self.cutover.challenger_geometry,cutover_training)
+            except (ValueError,KeyError) as grading_error:
+                self.cutover_fallback = str(grading_error)
+                self.cutover = replace(self.cutover,state='FAILED',
+                                       reasons=self.cutover.reasons+('SWITCH_FAILED',),error=str(grading_error))
+        if grading_scoring is None:
+            grading_scoring = self._score_live(self.model,self.calibration,self.geometry,grading_training)
+        else:
+            self.scoring_model = self.cutover.challenger_model
+            self.scoring_calibration = self.cutover.challenger_calibration
+            self.scoring_geometry = self.cutover.challenger_geometry
+        self.candidates = tuple(grading_scoring)
         self.data_key = grading_fingerprint({'payload':self.source.digest,'window':raw_clock,
-                                     'estimator':self.model.describe(),'policy':'citralign-1'})
+                                     'estimator':self.model.describe(),'policy':'citralign-1',
+                                     'cutover':self.cutover.public(),'scoring_sha256':self.scoring_model.parameters.get('fit_sha256','')})
+
+    def _score_live(self,model,calibration,geometry,training):
+        observed = {row.area for row in training}
+        return [grading_judge(ticket,self.live_signals[ticket.reference],calibration,
+                              grading_support_check(self.live_signals[ticket.reference],geometry,observed),model)
+                for ticket in self.replay.live]
 
     def evidence(self):
         return {'source': {'delivered':self.source.delivery_count,'accepted':len(self.source.rows),
                             'rejected':len(self.source.rejected),'digest':self.source.digest},
                 'replay':grading_embargo_audit(self.replay),'validation':self.validation.public(),
                 'model':self.model.describe(),'calibration':self.calibration.public(),
+                'cutover':self.cutover.public(),'scoring':{'role':'challenger' if self.cutover.switched else 'champion',
+                                                        'fallback':self.cutover_fallback,
+                                                        'fit_sha256':self.scoring_model.parameters.get('fit_sha256',''),
+                                                        'calibration':self.scoring_calibration.public()},
                 'geometry':self.geometry.inspect(),'shift':self.shift.public(),'as_of':self.clock.scored.isoformat()}
 
     def diagnostics(self):
@@ -70,6 +109,8 @@ class Session:
                 'audited_records':grading_scored_revisions(self.model,self.audit),
                 'conditional_drift':grading_conditional_population(self.shift,self.training,incoming),
                 'composition':grading_isolate_mix(self.training,incoming),
+                'cutover':self.cutover.public(),
+                'scoring_role':'challenger' if self.cutover.switched else 'champion',
                 'capacity_sensitivity':grading_reserve_sensitivity(self.candidates,grading_BASE_CAPACITY,()),
                 'area_impact':grading_availability_impact(self.candidates,grading_BASE_CAPACITY)}
 
@@ -89,9 +130,9 @@ class Session:
         ticket = next(grading_item for grading_item in self.candidates if grading_item.reference==reference)
         return {**ticket.public(),'record':source.public(),
                 'revisions':grading_revision_chain(self.source.rows,reference,self.clock.scored),
-                'sensitivity':grading_local_sensitivity(self.model,self.live_signals[reference]),
-                'measurement_bounds':grading_measurement_uncertainty(self.model,grading_perturbation_paths(source,self.geometry)),
-                'importance':grading_attribution_breakdown(self.model,self.live_signals[reference]),
+                'sensitivity':grading_local_sensitivity(self.scoring_model,self.live_signals[reference]),
+                'measurement_bounds':grading_measurement_uncertainty(self.scoring_model,grading_perturbation_paths(source,self.scoring_geometry)),
+                'importance':grading_attribution_breakdown(self.scoring_model,self.live_signals[reference]),
                 'cutoff_transition':grading_cutoff_comparison(self.source.rows,reference,self.clock.calibration_end,self.clock.scored)}
 
     def rejection_manifest(self):

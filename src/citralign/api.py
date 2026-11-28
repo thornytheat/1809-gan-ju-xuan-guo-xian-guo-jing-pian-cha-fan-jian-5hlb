@@ -88,6 +88,10 @@ def grading_record(reference:str):
 def grading_evidence():
     return current().evidence()
 
+@app.get('/api/cutover')
+def grading_cutover():
+    return current().cutover.public()
+
 @app.get('/api/diagnostics')
 def grading_diagnostics():
     return current().diagnostics()
